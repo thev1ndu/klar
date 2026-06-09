@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-gateway-config
+  labels:
+    app: mcp-gateway
+data:
+  PROXY_PORT: "8080"
+  MCP_PORT: "9090"
+  METRICS_PORT: "9091"
+  LOG_LEVEL: "info"
+  MIN_CONFIDENCE: "0.5"
+  MAX_STORE_ENTRIES: "10000"
+  STORE_PATH: "/data/fixes.json"
+  MAX_RPS: "1000"
+  MIN_RPS: "10"
+  LLM_PROVIDER: "anthropic"
+  LLM_MODEL: "claude-haiku-4-5-20251001"
+  LLM_TIMEOUT_MS: "5000"
+  # Set PROXY_TARGET to the base URL of the external API being proxied.
+  PROXY_TARGET: "https://api.example.com"

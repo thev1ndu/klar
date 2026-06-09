@@ -1,0 +1,38 @@
+# Binaries
+KLAR/mcp-gateway
+KLAR/bin/
+
+# Go build cache
+*.o
+*.a
+*.so
+
+# Go test cache
+*.test
+*.out
+
+# Environment / secrets
+.env
+.env.*
+*.env
+
+# Data / fix store
+KLAR/data/
+data/
+fixes.json
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+KLAR/.dockerignore
+
+# Kubernetes secrets (never commit)
+k8s/secret*.yaml
