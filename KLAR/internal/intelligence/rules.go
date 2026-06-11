@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"strings"
 )
 
@@ -12,7 +11,8 @@ import (
 // Returns (suggestion, true) on match, (nil, false) if the rule does not apply.
 type RuleFunc func(req *FailedRequest) (*Suggestion, bool)
 
-// DefaultRules is the ordered list of rule-based strategies.
+// DefaultRules is the ordered list of rule-based correction strategies.
+// Rules run before the Analyst; first match with sufficient confidence wins.
 var DefaultRules = []RuleFunc{
 	ruleContentType,
 	ruleRenameMissingField,
@@ -22,13 +22,13 @@ var DefaultRules = []RuleFunc{
 
 // fieldAliases maps canonical API field names to common client-side synonyms.
 var fieldAliases = map[string][]string{
-	"user_email": {"email"},
-	"user_id":    {"id", "userId", "user"},
-	"username":   {"name", "user_name"},
-	"login":      {"username", "user_name"},
+	"user_email":   {"email"},
+	"user_id":      {"id", "userId", "user"},
+	"username":     {"name", "user_name"},
+	"login":        {"username", "user_name"},
 	"phone_number": {"phone", "mobile"},
-	"first_name": {"firstName", "fname"},
-	"last_name":  {"lastName", "lname"},
+	"first_name":   {"firstName", "fname"},
+	"last_name":    {"lastName", "lname"},
 }
 
 // ruleContentType fixes a 415 by setting the Content-Type header.
@@ -100,7 +100,6 @@ func ruleRemoveExtraField(req *FailedRequest) (*Suggestion, bool) {
 		return nil, false
 	}
 
-	// Try to extract the offending field name from the error message.
 	fieldName := extractQuotedWord(errorStr)
 	if fieldName == "" {
 		return nil, false
@@ -173,25 +172,47 @@ func ruleTypeCoercion(req *FailedRequest) (*Suggestion, bool) {
 	}, true
 }
 
-// extractQuotedWord pulls the first single- or double-quoted token from s.
-func extractQuotedWord(s string) string {
-	for _, delim := range []byte{'"', '\''} {
-		start := bytes.IndexByte([]byte(s), delim)
-		if start == -1 {
-			continue
-		}
-		end := bytes.IndexByte([]byte(s[start+1:]), delim)
-		if end == -1 {
-			continue
-		}
-		return s[start+1 : start+1+end]
-	}
-	return ""
+// ── Prompt builders — shared by all Analyst providers ────────────────────────
+
+// buildFixPrompt constructs the Analyst prompt for a self-healing rewrite.
+func buildFixPrompt(req *FailedRequest) string {
+	return fmt.Sprintf(
+		"You are an API request repair assistant.\n\n"+
+			"An HTTP %s request to %s failed with status %d.\n\n"+
+			"Error response:\n%s\n\nOriginal request body:\n%s\n\n"+
+			"Return ONLY a JSON object that is the corrected request body. "+
+			"Do not explain. Do not wrap in markdown.",
+		req.Method, req.TargetURL, req.StatusCode,
+		string(req.ErrorBody), string(req.RequestBody),
+	)
 }
 
-// parseJSONBody parses a JSON string and returns the marshalled bytes, or nil.
+// buildResolvePrompt constructs the Analyst prompt for NL intent resolution.
+func buildResolvePrompt(intent, targetURL string) string {
+	return fmt.Sprintf(
+		"You are an API parameter resolver.\n\n"+
+			"Convert the following natural-language request into structured API parameters "+
+			"for the endpoint: %s\n\n"+
+			"Request: %q\n\n"+
+			"Return ONLY a flat JSON object whose keys are the API parameter names and "+
+			"values are the extracted values. Do not explain. Do not wrap in markdown.\n"+
+			"Example: {\"q\": \"Colombo\", \"units\": \"metric\"}",
+		targetURL, intent,
+	)
+}
+
+// ── JSON helpers — shared utilities ──────────────────────────────────────────
+
+// parseJSONBody attempts to parse a raw LLM response as a JSON object,
+// stripping any markdown code fences if present.
 func parseJSONBody(raw string) []byte {
 	raw = strings.TrimSpace(raw)
+	// Strip markdown code fences (```json ... ```)
+	if strings.HasPrefix(raw, "```") {
+		if end := strings.LastIndex(raw, "```"); end > 3 {
+			raw = strings.TrimSpace(raw[strings.Index(raw, "\n")+1 : end])
+		}
+	}
 	var v interface{}
 	if err := json.Unmarshal([]byte(raw), &v); err != nil {
 		return nil
@@ -201,6 +222,21 @@ func parseJSONBody(raw string) []byte {
 		return nil
 	}
 	return b
+}
+
+// parseParamMap parses a raw LLM response into a string→any parameter map.
+func parseParamMap(raw string) (map[string]any, error) {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "```") {
+		if end := strings.LastIndex(raw, "```"); end > 3 {
+			raw = strings.TrimSpace(raw[strings.Index(raw, "\n")+1 : end])
+		}
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return nil, fmt.Errorf("analyst returned non-JSON params: %w", err)
+	}
+	return m, nil
 }
 
 // jsonEqual reports whether two JSON byte slices are semantically equal.
@@ -217,18 +253,18 @@ func jsonEqual(a, b []byte) bool {
 	return bytes.Equal(ra, rb)
 }
 
-// buildPrompt constructs the LLM prompt for a failed request.
-func buildPrompt(req *FailedRequest) string {
-	return fmt.Sprintf(
-		"You are an API request repair assistant.\n\n"+
-			"An HTTP %s request to %s failed with status %d.\n\n"+
-			"Error response:\n%s\n\nOriginal request body:\n%s\n\n"+
-			"Return ONLY a JSON object that is the corrected request body. "+
-			"Do not explain. Do not wrap in markdown.",
-		req.Method, req.TargetURL, req.StatusCode,
-		string(req.ErrorBody), string(req.RequestBody),
-	)
+// extractQuotedWord pulls the first single- or double-quoted token from s.
+func extractQuotedWord(s string) string {
+	for _, delim := range []byte{'"', '\''} {
+		start := bytes.IndexByte([]byte(s), delim)
+		if start == -1 {
+			continue
+		}
+		end := bytes.IndexByte([]byte(s[start+1:]), delim)
+		if end == -1 {
+			continue
+		}
+		return s[start+1 : start+1+end]
+	}
+	return ""
 }
-
-// Ensure http package is used.
-var _ = http.Header{}

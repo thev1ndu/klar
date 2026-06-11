@@ -1,6 +1,6 @@
 # Binaries
+KLAR/klar
 KLAR/mcp-gateway
-KLAR/bin/
 
 # Go build cache
 *.o

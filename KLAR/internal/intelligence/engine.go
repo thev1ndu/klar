@@ -5,7 +5,7 @@ import (
 	"net/http"
 )
 
-// FailedRequest carries everything the engine needs to propose a fix.
+// FailedRequest carries everything the Engine needs to propose a fix.
 type FailedRequest struct {
 	TargetURL      string
 	Method         string
@@ -19,7 +19,7 @@ type FailedRequest struct {
 type Suggestion struct {
 	NewBody    []byte
 	NewHeaders http.Header
-	Source     string  // "cache" | "rules" | "llm"
+	Source     string  // "cache" | "rules" | "analyst:<provider>"
 	Confidence float32
 	CacheKey   string
 }
@@ -29,48 +29,40 @@ type Engine interface {
 	Suggest(ctx context.Context, req *FailedRequest) (*Suggestion, error)
 }
 
-type engine struct {
-	rules  []RuleFunc
-	llm    LLMClient
+// cortex is the default Engine implementation: runs rule-based strategies
+// first, then falls back to the Analyst when no rule matches.
+type cortex struct {
+	rules   []RuleFunc
+	analyst Analyst
 	minConf float32
 }
 
-// New creates an Engine with the given rule set and LLM client.
-func New(rules []RuleFunc, llm LLMClient, minConfidence float32) Engine {
-	return &engine{rules: rules, llm: llm, minConf: minConfidence}
+// New creates an Engine with the given rule set and Analyst.
+func New(rules []RuleFunc, analyst Analyst, minConfidence float32) Engine {
+	return &cortex{rules: rules, analyst: analyst, minConf: minConfidence}
 }
 
-func (e *engine) Suggest(ctx context.Context, req *FailedRequest) (*Suggestion, error) {
-	// Try each rule in order; first match wins.
-	for _, rule := range e.rules {
-		if s, ok := rule(req); ok {
-			if s.Confidence >= e.minConf {
-				return s, nil
-			}
-		}
-	}
+// NewNoop returns an Engine that always returns nil — used when
+// IntelligenceEnabled is false so the interceptor skips self-healing entirely.
+func NewNoop() Engine { return noopEngine{} }
 
-	// Fall back to LLM.
-	if e.llm != nil {
-		return e.llmSuggest(ctx, req)
-	}
+type noopEngine struct{}
 
+func (noopEngine) Suggest(_ context.Context, _ *FailedRequest) (*Suggestion, error) {
 	return nil, nil
 }
 
-func (e *engine) llmSuggest(ctx context.Context, req *FailedRequest) (*Suggestion, error) {
-	prompt := buildPrompt(req)
-	raw, err := e.llm.Complete(ctx, prompt)
-	if err != nil || raw == "" {
-		return nil, err
+func (c *cortex) Suggest(ctx context.Context, req *FailedRequest) (*Suggestion, error) {
+	// Rule-based strategies run first — they are cheap and deterministic.
+	for _, rule := range c.rules {
+		if s, ok := rule(req); ok && s.Confidence >= c.minConf {
+			return s, nil
+		}
 	}
-	body := parseJSONBody(raw)
-	if body == nil || jsonEqual(body, req.RequestBody) {
-		return nil, nil
+
+	// Analyst fallback (LLM-backed agent).
+	if c.analyst != nil {
+		return c.analyst.SuggestFix(ctx, req)
 	}
-	return &Suggestion{
-		NewBody:    body,
-		Source:     "llm",
-		Confidence: 0.65,
-	}, nil
+	return nil, nil
 }
